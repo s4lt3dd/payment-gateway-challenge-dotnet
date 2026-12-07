@@ -12,4 +12,19 @@ services:
       - type: bind
         source: ./imposters
         target: /imposters
-      
+
+  payment_gateway:
+    container_name: payment_gateway
+    # Opt-in, so plain `docker compose up` still starts only the bank simulator, as in the original template.
+    profiles: ["gateway"]
+    build: .
+    ports:
+      # Not 5067, so it can run next to `dotnet run`.
+      - "5080:8080"
+    environment:
+      # Inside the compose network the bank is reached by service name, not localhost.
+      Bank__BaseUrl: http://bank_simulator:8080
+      # A local dev stack, so Swagger is on. A real deployment would use Production.
+      ASPNETCORE_ENVIRONMENT: Development
+    depends_on:
+      - bank_simulator
