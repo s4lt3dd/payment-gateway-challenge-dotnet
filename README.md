@@ -12,10 +12,10 @@ An ASP.NET Core 8 API that lets a merchant take a card payment and look it up la
 
 **From source (needs the .NET 8 SDK):**
 ```
-docker compose up
+docker compose up -d
 dotnet run --project src/PaymentGateway.Api
 ```
-`docker compose up` starts only the bank simulator, as in the original template. The gateway is on `https://localhost:7092` or `http://localhost:5067`, with Swagger at `/swagger`.
+`docker compose up -d` starts only the bank simulator, in the background, as in the original template. The gateway is on `https://localhost:7092` or `http://localhost:5067`, with Swagger at `/swagger`.
 
 **Everything in Docker (no .NET SDK needed):**
 ```
@@ -62,6 +62,7 @@ PaymentsController   HTTP only: validate, call the service, map the result to 20
 - **A card is valid until the end of its expiry month,** so the current month is accepted.
 - **Only `GBP`, `USD` and `EUR` are supported,** as the brief asks for at most three currencies.
 - **The bank being unavailable is a `502`, and a bank timeout is a `504`. Neither stores anything.**
+- **.NET 8, as in the template.** It went out of support in November 2026, so a real deployment would move to .NET 10, the current long-term support release.
 
 ## API design
 
@@ -182,7 +183,7 @@ Why:
 Why:
 - **Separate from `502` because the merchant must act differently.** After a `502` the bank made no decision, so a retry is safe. After a `504` the bank may have charged the card, so an automatic retry could charge the shopper twice. The merchant should hold the order for reconciliation or ask the shopper first.
 - **`504` is the standard status for this:** the server behind the gateway didn't answer in time.
-- **Nothing is stored,** as with a `502`: we have no decision to record. Idempotency keys (see [What I'd add next](#what-id-add-next)) would make a retry after a `504` safe.
+- **Nothing is stored,** as with a `502`: we have no decision to record. So an idempotency key on its own wouldn't make a retry safe: there'd be no stored result to return, and the retry would go to the bank again. That needs the payment saved as Pending before the bank is called (see [What I'd add next](#what-id-add-next)).
 - **Known limitation:** a bank `500`, or a `200` we can't read, also leaves the outcome uncertain, but returns `502`. Only a timeout is certain to be ambiguous, so only a timeout gets `504`.
 
 ### GET /api/payments/{id}
@@ -219,7 +220,7 @@ Why: the resource doesn't exist. It's a client-side problem, so the merchant sho
 - **A `400` from the bank** is treated as Unavailable (a `502` to the merchant), because no decision was made. It is logged as an Error, not a Warning: our validation should make it impossible, so it means our rules and the bank's disagree.
 - **A `200` without the `authorized` flag** is treated as Unavailable and logged as an Error. Reading a missing flag as `false` would tell the shopper "declined" when the bank said nothing.
 - **Authorized without an authorization code** is still Authorized, with a Warning logged. The bank has reserved the money, so a `502` would make the merchant retry and risk charging twice.
-- **Timeout: 10 seconds** (`Bank:Timeout` in config), instead of `HttpClient`'s 100-second default, because a shopper is waiting at checkout. After a timeout we don't know whether the bank charged the card, so the merchant gets a `504`, not a `502`. Idempotency keys (below) would make a retry safe.
+- **Timeout: 10 seconds** (`Bank:Timeout` in config), instead of `HttpClient`'s 100-second default, because a shopper is waiting at checkout. After a timeout we don't know whether the bank charged the card, so the merchant gets a `504`, not a `502`. Saving the payment as Pending before the call (below) would give a retry something to find, instead of charging again.
 - **A merchant disconnecting doesn't cancel the bank call.** The request's cancellation token is deliberately not passed to the bank: once asked, the bank may move money, so the gateway waits for its answer (bounded by the timeout) and stores the payment. Otherwise a dropped connection could leave a charged card with no record. The merchant can't see that response, which is what idempotency keys (below) would fix.
 - **No automatic retries.** Without an idempotency key, retrying a payment could charge the shopper twice, so the gateway leaves the decision to the merchant.
 - **Tests use WireMock.Net,** a stub HTTP server configured per test, as the challenge README recommends. It covers cases the simulator can't produce: timeouts, an unreachable bank, and unreadable responses. The Docker simulator is used for end-to-end checks.
@@ -257,6 +258,7 @@ Every payment leaves one line per decision, at a level that matches who needs to
 
 ### What I'd add next
 - **Idempotency keys:** if the connection drops after the bank charges the card but before the merchant gets our response, a retry would charge the shopper twice. An `Idempotency-Key` header would let the gateway return the original result instead of processing the payment again.
+- **Save the payment as Pending before calling the bank,** then update it with the bank's answer. Today a timeout stores nothing, and with a real database the insert could fail after the bank has charged the card. Either way the charge has no record. A Pending record gives an idempotency key something to return on a retry, and a reconciliation job could settle anything left Pending with the bank.
 - **Authentication and authorization:** confirm who the merchant is, and ensure they can only access their own payments.
 - **Rate limiting:** protect the gateway and the bank from floods of requests.
 - **Versioning:** let the API change without breaking existing merchants, and plan for backwards compatibility.
